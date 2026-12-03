@@ -8,8 +8,10 @@ import jwt from 'jsonwebtoken'
 import dotenv from 'dotenv'
 import mongoose from 'mongoose'
 import { createAdapter } from '@socket.io/redis-adapter'
-import { RedisStore } from 'rate-limit-redis'
-import { initRedis } from './config/redis.js'
+import { FailoverStore } from './middleware/rateLimitStore.js'
+// isRedisReady (configured AND connected) guards the per-request Redis calls below: a disconnected
+// client queues commands, which would hang an answer submit until Redis returns.
+import { initRedis, isRedisReady } from './config/redis.js'
 import { canJoinRoom } from './services/roomJoinAuthz.js'
 import { computeRanked } from './services/leaderboardAgg.js'
 import { computeRankedIncremental, invalidateLeaderboardCache } from './services/leaderboardCache.js'
@@ -24,6 +26,7 @@ import transcriptRoutes from './routes/transcripts.js'
 import responseRoutes from './routes/responses.js'
 import researchRoutes from './routes/research.js'
 import adminRoutes from './routes/admin.js'
+import classRoutes from './routes/classes.js'
 
 // Import models for reference
 import './models/index.js'
@@ -150,7 +153,7 @@ async function broadcastCounts(roomId) {
 
 async function scheduleCountsBroadcast(roomId) {
   const id = String(roomId)
-  if (redis.enabled) {
+  if (isRedisReady()) {
     try {
       const won = await redis.client.set(`live:cnt:sched:${id}`, INSTANCE_ID, { NX: true, PX: LIVE_THROTTLE_MS })
       if (won === 'OK') setTimeout(() => broadcastCounts(id), LIVE_THROTTLE_MS)
@@ -201,7 +204,7 @@ async function broadcastLeaderboard(roomId, { incremental = false } = {}) {
     // in anonymous mode — otherwise a student could read their position from the POST /responses reply
     // even though the leaderboard hides it. Same refresh cadence as the board, so it tracks a
     // mid-session toggle at the next fold, consistently across instances (shared Redis hash).
-    if (redis.enabled) {
+    if (isRedisReady()) {
       try {
         const flat = { _total: String(full.length), _anon: anonymous ? '1' : '0' }
         rankByStudent.forEach((rank, sid) => { flat[sid] = String(rank) })
@@ -286,7 +289,7 @@ async function refreshLeaderboardNow(roomId) {
 // may lag during an active burst (Option A — the student still gets their points immediately).
 async function getCachedStudentRank(roomId, studentId) {
   const id = String(roomId)
-  if (redis.enabled) {
+  if (isRedisReady()) {
     try {
       const [rank, total, anon] = await redis.client.hmGet(`live:ranks:${id}`, [String(studentId), '_total', '_anon'])
       const totalParticipants = total != null ? Number(total) : null
@@ -315,8 +318,9 @@ app.set('trust proxy', 1)
 
 // Rate limiting — shared across instances via Redis when enabled, else per-process memory.
 // A shared store is required for multi-instance so limits are global, not N-times looser.
+// FailoverStore counts in memory while Redis is down, so a Redis outage can't hang every request.
 const rlStore = (prefix) => redis.enabled
-  ? new RedisStore({ prefix, sendCommand: (...args) => redis.client.sendCommand(args) })
+  ? new FailoverStore({ prefix, client: redis.client })
   : undefined
 
 const apiLimiter = rateLimit({
@@ -388,6 +392,7 @@ app.use('/api/transcripts', transcriptRoutes)
 app.use('/api/responses', responseRoutes)
 app.use('/api/research', researchRoutes)
 app.use('/api/admin', adminRoutes)
+app.use('/api/classes', classRoutes)
 
 // Health check
 app.get('/api/health', (req, res) => {
@@ -410,11 +415,23 @@ const SOCKET_JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-in-p
 async function authenticateSocket(socket, token) {
   const decoded = jwt.verify(token, SOCKET_JWT_SECRET)
   const User = (await import('./models/User.js')).default
-  const u = await User.findById(decoded.userId).select('role').lean()
+  const u = await User.findById(decoded.userId).select('role termsVersion').lean()
+  // Same Terms of Use gate as HTTP authenticate(): an account that has not accepted the current terms
+  // stays unauthenticated (cannot join rooms or receive polls) until it accepts and re-authenticates.
+  const { hasAcceptedCurrentTerms } = await import('./config/terms.js')
+  if (u && !hasAcceptedCurrentTerms(u)) {
+    socket.data.userId = null
+    socket.data.role = null
+    connectedUsers.delete(socket.id)
+    const e = new Error('Terms not accepted')
+    e.code = 'TERMS_REQUIRED'
+    throw e
+  }
   socket.data.userId = decoded.userId
   socket.data.role = u?.role || null
   socket.data.tokenExp = decoded.exp || null // seconds since epoch; used to enforce freshness below
   connectedUsers.set(socket.id, decoded.userId)
+  socket.join('user:' + decoded.userId)
   return socket.data
 }
 
@@ -546,6 +563,8 @@ io.on('connection', (socket) => {
     } catch (error) {
       if (error.name === 'TokenExpiredError') {
         socket.emit('authenticated', { success: false, error: 'Token expired', expired: true })
+      } else if (error.code === 'TERMS_REQUIRED') {
+        socket.emit('authenticated', { success: false, error: 'Terms not accepted', termsRequired: true })
       } else {
         socket.emit('authenticated', { success: false, error: 'Invalid token' })
       }
@@ -573,7 +592,17 @@ io.on('connection', (socket) => {
       // Authorize BEFORE subscribing to the room channel: resolve the room and check that this
       // caller is allowed in (teacher must own it; student may join an active room by code).
       const room = await Room.findByCode(roomCode)
-      const decision = canJoinRoom({ role, userId, room })
+      let isClassMember = false
+      if (room?.classId && role === 'student') {
+        const ClassMember = (await import('./models/ClassMember.js')).default
+        const membership = await ClassMember.findOne({
+          classId: room.classId,
+          studentId: userId,
+          status: 'active'
+        })
+        isClassMember = !!membership
+      }
+      const decision = canJoinRoom({ role, userId, room, isClassMember })
       if (!decision.ok) {
         socket.emit('room:error', { error: decision.error })
         return
@@ -604,9 +633,52 @@ io.on('connection', (socket) => {
       if (vp) socket.emit('video:progress', { time: vp.time, playing: vp.playing })
       // If the teacher's question popup is currently open, a late-joining student must start paused.
       if (videoPaused.get(roomCode)) socket.emit('video:pause')
+
+      // Late-join recovery: if an active question is running and student has not answered it yet, surface it
+      if (role === 'student' && room.currentQuestion) {
+        try {
+          const Question = (await import('./models/Question.js')).default
+          const Response = (await import('./models/Response.js')).default
+          const q = await Question.findById(room.currentQuestion).lean()
+          if (q && (!q.closeAt || new Date(q.closeAt) > new Date())) {
+            const alreadyAnswered = await Response.findOne({ questionId: q._id, studentId: userId })
+            if (!alreadyAnswered) {
+              socket.emit('question:started', {
+                questionId: q._id,
+                question: sanitizeQuestionForStudents(q),
+                timer: q.timeToAnswer || 30,
+                startTime: Date.now()
+              })
+            }
+          }
+        } catch { /* non-fatal */ }
+      }
     } catch (error) {
       console.error('Error in room:join:', error)
       socket.emit('room:error', { error: 'Failed to join room' })
+    }
+  })
+
+  // Class subscriptions for real-time class room events
+  socket.on('class:join', (data) => {
+    const classId = typeof data === 'string' ? data : data?.classId
+    if (classId) {
+      const roomKey = `class:${classId}`
+      socket.join(roomKey)
+      if (!socket.data) socket.data = {}
+      if (!socket.data.joinedClasses) socket.data.joinedClasses = new Set()
+      socket.data.joinedClasses.add(roomKey)
+    }
+  })
+
+  socket.on('class:leave', (data) => {
+    const classId = typeof data === 'string' ? data : data?.classId
+    if (classId) {
+      const roomKey = `class:${classId}`
+      socket.leave(roomKey)
+      if (socket.data?.joinedClasses) {
+        socket.data.joinedClasses.delete(roomKey)
+      }
     }
   })
 
@@ -704,8 +776,22 @@ io.on('connection', (socket) => {
     socket.to(data.roomCode).emit('video:resume')
   })
 
+  // A GENERATED batch reached the teacher's review popup (auto segment or Paste & Generate; Create Q
+  // never sends this) → every student in the room gets a one-off "question time" cue. No payload, no
+  // state: late joiners are not replayed this (they see the paused video / current question instead).
+  socket.on('questions:ready', async (data) => {
+    if (!(await verifyRoomOwner(socket, data?.roomCode))) return
+    socket.to(data.roomCode).emit('questions:ready')
+  })
+
   socket.on('disconnect', () => {
     if (socket.data?._expiryTimer) { clearTimeout(socket.data._expiryTimer); socket.data._expiryTimer = null }
+    if (socket.data?.joinedClasses) {
+      for (const roomKey of socket.data.joinedClasses) {
+        socket.leave(roomKey)
+      }
+      socket.data.joinedClasses.clear()
+    }
     const userId = connectedUsers.get(socket.id)
     connectedUsers.delete(socket.id)
     console.log('Client disconnected:', socket.id, userId ? `(user: ${userId})` : '')

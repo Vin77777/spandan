@@ -1,50 +1,99 @@
 import React, { useState, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
+
 import useAuthStore from '../stores/authStore'
 import useSocketStore from '../stores/socketStore'
 import useRoomStore from '../stores/roomStore'
 import Sidebar from '../components/Sidebar'
-import ThemeToggle from '../components/ThemeToggle'
-import ProfileDropdown from '../components/ProfileDropdown'
 import { API_URL } from '../config.js'
 import useIsMobile from '../hooks/useIsMobile'
+import useNow from '../hooks/useNow'
+
+import {
+  PageHeader,
+  pageWash,
+  greeting,
+  dateLabel,
+  LiveClock,
+  RoomCard,
+  Pill,
+  EmptyState,
+} from '../components/AppUI'
+
+import {
+  StatTile,
+  TileGrid,
+  SectionLabel,
+  SectionHeader,
+  cardStyle,
+} from '../components/InsightUI'
+
+import {
+  CircleCheck,
+  Clapperboard,
+  GraduationCap,
+  Library,
+  Link as LinkIcon,
+  Mic,
+  SkipForward,
+  Telescope,
+  TrendingUp,
+} from 'lucide-react'
 
 function StudentDashboard() {
   const isMobile = useIsMobile()
+  const now = useNow()
   const navigate = useNavigate()
   const { user, token } = useAuthStore()
-  const { socket, isConnected, joinRoom, leaveRoom } = useSocketStore()
-  const { activeRooms, joinRoomByCode, setAuthToken, fetchActiveRooms } = useRoomStore()
-  
+  const { joinRoom } = useSocketStore()
+  const {
+    activeRooms,
+    joinRoomByCode,
+    setAuthToken,
+    fetchActiveRooms,
+  } = useRoomStore()
+
   const [roomCode, setRoomCode] = useState('')
   const [isJoining, setIsJoining] = useState(false)
+  const [joinError, setJoinError] = useState('')
   const [stats, setStats] = useState({
     totalRooms: 0,
     pollsTaken: 0,
     pollsMissed: 0,
-    average: 0
+    average: 0,
   })
 
   useEffect(() => {
-    if (token) {
-      setAuthToken(token)
-      fetchStudentStats()
-      fetchActiveRooms()
-    }
+    if (!token) return
+
+    setAuthToken(token)
+    fetchStudentStats()
+    fetchActiveRooms()
   }, [token])
 
   const fetchStudentStats = async () => {
     try {
-      const res = await fetch(`${API_URL}/responses/stats/student/${user._id}`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      })
+      if (!user?._id) return
+
+      const res = await fetch(
+        `${API_URL}/responses/stats/student/${user._id}`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        },
+      )
+
+      if (!res.ok) {
+        throw new Error(`Failed to fetch student stats (${res.status})`)
+      }
+
       const data = await res.json()
+
       if (data.stats) {
         setStats({
           totalRooms: data.stats.totalRooms || 0,
           pollsTaken: data.stats.pollsTaken || 0,
           pollsMissed: data.stats.pollsMissed || 0,
-          average: data.stats.average || 0
+          average: data.stats.average || 0,
         })
       }
     } catch (err) {
@@ -53,155 +102,179 @@ function StudentDashboard() {
   }
 
   const handleJoinRoom = async () => {
-    if (!roomCode.trim()) return
+    const normalizedCode = roomCode.trim().toUpperCase()
+    setJoinError('')
+
+    if (!normalizedCode) {
+      setJoinError('Please enter the 6-character room code.')
+      return
+    }
+
+    if (normalizedCode.length !== 6) {
+      setJoinError('Room codes are exactly 6 characters.')
+      return
+    }
+
     setIsJoining(true)
+
     try {
-      // First validate the room exists via API
-      const room = await joinRoomByCode(roomCode.trim().toUpperCase())
-      // Then join via socket
+      // Validate the room through the API before navigating to the live session.
+      const room = await joinRoomByCode(normalizedCode)
+
+      // The session page will also re-join when its authenticated socket is ready.
       joinRoom(room.code, user._id)
-      // Then navigate to session
       navigate(`/student/session/${room.code}`)
     } catch (err) {
       console.error('Failed to join room:', err)
+      setJoinError(
+        err.message || 'Unable to join this room. Check the code and try again.',
+      )
     } finally {
       setIsJoining(false)
     }
   }
 
-  const statCards = [
-    { icon: '📚', value: stats.totalRooms, label: 'Total Rooms', tint: '#3b82f6' },
-    { icon: '✅', value: stats.pollsTaken, label: 'Polls Taken', tint: '#10b981' },
-    { icon: '❌', value: stats.pollsMissed, label: 'Polls Missed', tint: '#ef4444' },
-    { icon: '📈', value: `${stats.average}%`, label: 'Earned Points %', tint: '#8b5cf6' }
-  ]
+  const totalPolls = stats.pollsTaken + stats.pollsMissed
+  const firstName = (user?.name || 'Student').split(' ')[0]
+  const joinDisabled = isJoining || roomCode.trim().length !== 6
 
   return (
-    <div style={{
-      display: 'flex',
-      minHeight: '100vh',
-      background: 'var(--bg-primary)',
-      fontFamily: '"Segoe UI", Tahoma, Geneva, Verdana, sans-serif',
-      maxWidth: '100%',
-      boxSizing: 'border-box'
-    }}>
+    <div
+      style={{
+        display: 'flex',
+        minHeight: '100vh',
+        background: 'var(--bg-primary)',
+        fontFamily: '"Segoe UI", Tahoma, Geneva, Verdana, sans-serif',
+        maxWidth: '100%',
+        boxSizing: 'border-box',
+      }}
+    >
       <Sidebar user={user} />
 
-      {/* Main Content */}
-      <div style={{
-        flex: 1,
-        minWidth: 0,
-        display: 'flex',
-        flexDirection: 'column',
-        marginLeft: 'var(--sidebar-width, 240px)',
-        transition: 'margin-left 0.2s ease'
-      }}>
-        {/* Header - Blue gradient bar */}
-        <header style={{
-          background: 'var(--header-bg)',
-          color: 'white',
-          padding: isMobile ? '20px 16px' : '28px 32px',
-          paddingLeft: isMobile ? '64px' : '32px',
-          boxShadow: 'var(--shadow-md)'
-        }}>
-          <div style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: '12px',
-            flexWrap: 'wrap'
-          }}>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <h1 style={{
-                margin: 0,
-                fontSize: isMobile ? '20px' : '26px',
-                fontWeight: '700',
-                letterSpacing: '-0.02em'
-              }}>
-                Welcome, {user?.name || 'Student'}!
-              </h1>
-              <p style={{ margin: '6px 0 0', opacity: 0.9, fontSize: '14px' }}>
-                Join rooms and participate in polls
-              </p>
-            </div>
-            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexShrink: 0 }}>
-              <ThemeToggle />
-              <ProfileDropdown />
-            </div>
-          </div>
-        </header>
-
-        {/* Dashboard content */}
-        <div style={{
+      <div
+        style={{
           flex: 1,
-          padding: isMobile ? '16px' : '32px',
-          maxWidth: '100%',
-          boxSizing: 'border-box'
-        }}>
-          {/* Stats Cards */}
-          <div style={{
-            display: 'grid',
-            gridTemplateColumns: isMobile ? '1fr 1fr' : 'repeat(auto-fit,minmax(220px, 1fr))',
-            gap: isMobile ? '12px' : '20px',
-            marginBottom: isMobile ? '24px' : '32px'
-          }}>
-            {statCards.map((card) => (
-              <div key={card.label} style={{
-                background: 'var(--bg-card)',
-                borderRadius: 'var(--radius-lg)',
-                padding: '24px',
-                boxShadow: 'var(--shadow-md)',
-                border: '1px solid var(--border-color)',
-                minWidth: 0,
-                boxSizing: 'border-box'
-              }}>
-                <div style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  width: '48px',
-                  height: '48px',
-                  borderRadius: 'var(--radius)',
-                  fontSize: '24px',
-                  marginBottom: '12px',
-                  background: `${card.tint}1a`
-                }}>{card.icon}</div>
-                <div style={{
-                  fontSize: isMobile ? '26px' : '30px',
-                  fontWeight: '700',
-                  color: 'var(--text-primary)',
-                  letterSpacing: '-0.02em'
-                }}>{card.value}</div>
-                <div style={{ fontSize: '14px', color: 'var(--text-secondary)', marginTop: '4px' }}>{card.label}</div>
-              </div>
+          minWidth: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          marginLeft: 'var(--sidebar-width, 240px)',
+          transition: 'margin-left 0.2s ease',
+        }}
+      >
+        <PageHeader
+          isMobile={isMobile}
+          icon={GraduationCap}
+          eyebrow={
+            <>
+              {dateLabel(now)} · <LiveClock />
+            </>
+          }
+          title={`${greeting(now)}, ${firstName}!`}
+          subtitle="Join rooms and participate in polls"
+        />
+
+        <div
+          style={{
+            flex: 1,
+            padding: isMobile ? '16px' : '28px 32px 32px',
+            maxWidth: '100%',
+            boxSizing: 'border-box',
+            background: pageWash,
+          }}
+        >
+          <SectionLabel>Your progress</SectionLabel>
+
+          <TileGrid isMobile={isMobile} cols={4} tour="stats">
+            {[
+              {
+                icon: Library,
+                label: 'Rooms joined',
+                value: stats.totalRooms,
+                sub: 'sessions attended',
+                tint: 'var(--accent)',
+              },
+              {
+                icon: CircleCheck,
+                label: 'Polls taken',
+                value: stats.pollsTaken,
+                sub: totalPolls ? `of ${totalPolls} polls` : 'answered so far',
+                tint: '#10b981',
+                progress: totalPolls
+                  ? (stats.pollsTaken / totalPolls) * 100
+                  : undefined,
+              },
+              {
+                icon: SkipForward,
+                label: 'Polls missed',
+                value: stats.pollsMissed,
+                sub: stats.pollsMissed
+                  ? 'not answered in time'
+                  : 'none missed',
+                tint: '#ef4444',
+              },
+              {
+                icon: TrendingUp,
+                label: 'Earned points',
+                value: `${stats.average}%`,
+                sub: 'of the points available',
+                tint: '#8b5cf6',
+                progress: stats.average,
+              },
+            ].map((tile) => (
+              <StatTile key={tile.label} {...tile} isMobile={isMobile} />
             ))}
-          </div>
+          </TileGrid>
 
-          {/* Quick Join Section */}
-          <div style={{
-            background: 'var(--bg-card)',
-            borderRadius: 'var(--radius-lg)',
-            padding: isMobile ? '20px' : '24px',
-            boxShadow: 'var(--shadow-md)',
-            border: '1px solid var(--border-color)',
-            marginBottom: isMobile ? '24px' : '32px',
-            boxSizing: 'border-box'
-          }}>
-            <h2 style={{ margin: '0 0 20px', fontSize: '18px', fontWeight: '700', color: 'var(--text-primary)', letterSpacing: '-0.01em' }}>
-              Quick Join
-            </h2>
+          {/* Quick Join — preserve room validation and socket logic */}
+          <SectionLabel>Join a session</SectionLabel>
 
-            <div style={{
-              display: 'flex',
-              gap: '12px',
-              flexDirection: isMobile ? 'column' : 'row'
-            }}>
+          <div
+            data-tour="quick-join"
+            className="insight-card"
+            style={{
+              ...cardStyle(isMobile),
+              background:
+                'linear-gradient(135deg, color-mix(in srgb, var(--accent) 10%, var(--bg-card)) 0%, color-mix(in srgb, #8b5cf6 7%, var(--bg-card)) 100%)',
+              border:
+                '1px solid color-mix(in srgb, var(--accent) 22%, var(--border-color))',
+              marginBottom: isMobile ? '24px' : '32px',
+            }}
+          >
+            <SectionHeader
+              icon={LinkIcon}
+              title="Quick Join"
+              hint="Enter the room code your teacher shared to join the live session."
+            />
+
+            <div
+              style={{
+                display: 'flex',
+                gap: '12px',
+                flexDirection: isMobile ? 'column' : 'row',
+              }}
+            >
               <input
                 type="text"
+                className="app-input"
                 value={roomCode}
-                onChange={(e) => setRoomCode(e.target.value.toUpperCase())}
-                placeholder="Enter room code..."
-                maxLength={8}
+                onChange={(event) => {
+                  setJoinError('')
+                  setRoomCode(
+                    event.target.value
+                      .toUpperCase()
+                      .replace(/[^A-Z0-9]/g, '')
+                      .slice(0, 6),
+                  )
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !joinDisabled) {
+                    handleJoinRoom()
+                  }
+                }}
+                placeholder="Enter 6-character room code..."
+                aria-label="Room code"
+                autoComplete="off"
+                maxLength={6}
                 style={{
                   flex: 1,
                   minWidth: 0,
@@ -214,100 +287,135 @@ function StudentDashboard() {
                   color: 'var(--text-primary)',
                   letterSpacing: '2px',
                   fontWeight: '600',
-                  boxSizing: 'border-box'
+                  boxSizing: 'border-box',
                 }}
               />
 
               <button
                 onClick={handleJoinRoom}
-                disabled={isJoining || !roomCode.trim()}
+                disabled={joinDisabled}
                 style={{
                   padding: '11px 24px',
-                  background: (isJoining || !roomCode.trim()) ? 'var(--border-color)' : 'var(--accent-gradient)',
-                  color: (isJoining || !roomCode.trim()) ? 'var(--text-secondary)' : '#fff',
+                  background: joinDisabled
+                    ? 'var(--border-color)'
+                    : 'var(--accent-gradient)',
+                  color: joinDisabled ? 'var(--text-secondary)' : '#fff',
                   border: 'none',
                   borderRadius: 'var(--radius)',
                   fontSize: '15px',
                   fontWeight: '600',
-                  cursor: (isJoining || !roomCode.trim()) ? 'not-allowed' : 'pointer',
+                  cursor: joinDisabled ? 'not-allowed' : 'pointer',
                   whiteSpace: 'nowrap',
-                  transition: 'transform 0.15s ease, box-shadow 0.15s ease'
+                  transition: 'transform 0.15s ease, box-shadow 0.15s ease',
                 }}
               >
-                {isJoining ? 'Joining...' : 'Join Room'}
+                {isJoining ? 'Joining…' : 'Join Room'}
+              </button>
+            </div>
+
+            {joinError && (
+              <div
+                role="alert"
+                style={{
+                  marginTop: 14,
+                  padding: '11px 13px',
+                  borderRadius: 10,
+                  border: '1px solid rgba(239,68,68,0.3)',
+                  background: 'rgba(239,68,68,0.08)',
+                  color: '#b91c1c',
+                  fontSize: 13,
+                  lineHeight: 1.4,
+                }}
+              >
+                {joinError}
+              </div>
+            )}
+
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'flex-end',
+                marginTop: 12,
+              }}
+            >
+              <button
+                onClick={() => navigate('/student/join-room')}
+                style={{
+                  border: '1px solid var(--border-color)',
+                  background: 'transparent',
+                  color: 'var(--accent)',
+                  borderRadius: 10,
+                  padding: '8px 11px',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  fontSize: 12,
+                }}
+              >
+                Open Join Room page →
               </button>
             </div>
           </div>
 
-          {/* Active Joined Rooms Section */}
-          {activeRooms.length > 0 && (
-            <>
-              <h2 style={{ margin: '0 0 20px', fontSize: '18px', fontWeight: '700', color: 'var(--text-primary)', letterSpacing: '-0.01em' }}>
-                🟢 Previously Joined Active Rooms
-              </h2>
-              <div style={{
+          {/* Active joined rooms */}
+          <SectionLabel>
+            {`Your active rooms${activeRooms.length ? ` · ${activeRooms.length}` : ''}`}
+          </SectionLabel>
+
+          {activeRooms.length > 0 ? (
+            <div
+              style={{
                 display: 'grid',
-                gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fill, minmax(280px, 1fr))',
+                gridTemplateColumns: isMobile
+                  ? '1fr'
+                  : 'repeat(auto-fill, minmax(280px, 1fr))',
                 gap: '16px',
-                marginBottom: isMobile ? '24px' : '32px'
-              }}>
-                {activeRooms.map((room) => (
-                  <div
-                    key={room._id}
-                    onMouseEnter={(e) => {
-                      e.currentTarget.style.transform = 'translateY(-2px)'
-                      e.currentTarget.style.boxShadow = 'var(--shadow-lg)'
-                    }}
-                    onMouseLeave={(e) => {
-                      e.currentTarget.style.transform = 'translateY(0)'
-                      e.currentTarget.style.boxShadow = 'var(--shadow-md)'
-                    }}
-                    style={{
-                      display: 'flex',
-                      flexDirection: 'column',
-                      padding: '20px',
-                      background: 'var(--bg-card)',
-                      borderRadius: 'var(--radius-lg)',
-                      border: '1px solid var(--border-color)',
-                      boxShadow: 'var(--shadow-md)',
-                      minHeight: '140px',
-                      minWidth: 0,
-                      boxSizing: 'border-box',
-                      transition: 'transform 0.15s ease, box-shadow 0.15s ease'
-                    }}
-                  >
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <h3 style={{ margin: 0, fontSize: '16px', fontWeight: '700', color: 'var(--text-primary)', marginBottom: '8px', letterSpacing: '-0.01em' }}>
-                        {room.name}
-                      </h3>
-                      <p style={{ margin: '0 0 4px', fontSize: '13px', color: 'var(--text-secondary)' }}>
-                        Code: <strong style={{ color: 'var(--accent)', letterSpacing: '1px' }}>{room.code}</strong>
-                      </p>
-                      <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-secondary)' }}>
-                        {room.questionCount || 0} questions • {room.settings?.timeToAnswer || 30}s per question
-                      </p>
-                    </div>
-                    <button
-                      onClick={() => navigate(`/student/session/${room.code}`)}
+                marginBottom: isMobile ? '24px' : '32px',
+              }}
+            >
+              {activeRooms.map((room) => (
+                <RoomCard
+                  key={room._id}
+                  icon={
+                    room.settings?.mode === 'video' ? Clapperboard : Mic
+                  }
+                  tint={
+                    room.settings?.mode === 'video'
+                      ? '#ec4899'
+                      : 'var(--accent)'
+                  }
+                  title={room.name}
+                  code={room.code}
+                  status={
+                    <span
                       style={{
-                        marginTop: '16px',
-                        padding: '11px 18px',
-                        background: 'var(--accent-gradient)',
-                        color: '#fff',
-                        border: 'none',
-                        borderRadius: 'var(--radius)',
-                        fontSize: '14px',
-                        fontWeight: '600',
-                        cursor: 'pointer',
-                        transition: 'transform 0.15s ease'
+                        display: 'inline-flex',
+                        gap: 6,
+                        flexWrap: 'wrap',
                       }}
                     >
-                      🔄 Rejoin Room →
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </>
+                      <Pill tone="#10b981" dot>
+                        Live
+                      </Pill>
+                      {room.settings?.mode === 'video' && (
+                        <Pill tone="#ec4899">Video</Pill>
+                      )}
+                    </span>
+                  }
+                  meta={[
+                    `${room.questionCount || 0} questions`,
+                    `${room.settings?.timeToAnswer || 30}s each`,
+                  ]}
+                  actionLabel="Rejoin room →"
+                  onAction={() => navigate(`/student/session/${room.code}`)}
+                />
+              ))}
+            </div>
+          ) : (
+            <EmptyState
+              icon={Telescope}
+              title="No active rooms right now"
+              description="When your teacher starts a session, enter its code above. Rooms you join stay here while they are live."
+            />
           )}
         </div>
       </div>
